@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { extraError, splitEvenly, groupExtras, fetchExtras, saveExtras, personalExtras, extraTotals } from "./projectExtras";
+import { recipientOptions, recipientKey, extraError, splitEvenly, groupExtras, fetchExtras, saveExtras, personalExtras, extraTotals } from "./projectExtras";
 import { loadPersonalReport } from "./personalReport";
 import { selectionTotals, myProjectIncomeForMonth, projectIncomeTxs } from "./dashboardMetrics";
 
@@ -10,6 +10,36 @@ const project = { id:"a", name:"A", ownerId:"owner", contractSum:100000, paidAmo
 const query = result => ({ from: () => ({select: () => ({eq: () => result, in: () => result})}) });
 
 describe("доплаты", () => {
+  it("предлагает заказчика и исполнителей без команды, сохраняет ID сотрудника", () => {
+    const people = recipientOptions({ client:"Бюро", clientId:"c", executors:[
+      {name:"Иван", userId:null}, {name:"Ирина", userId:"staff"}] }, { id:"owner", name:"Я" }, []);
+    expect([...people.values()].map(o => o.part)).toEqual([
+      {userId:"owner"}, {recipientType:"client", recipientName:"Бюро", clientId:"c"},
+      {recipientType:"executor", recipientName:"Иван"}, {userId:"staff"}
+    ]);
+    const manual = {recipientType:"person", recipientName:" иВан "};
+    expect(recipientKey(manual)).toBe("name:иван");
+    expect(extraError({ ...extras[0], parts:[people.get("name:иван").part,manual] })).toContain("дважды");
+    expect(extraError({ ...extras[0], parts:[{...manual, recipientName:" "}] })).toContain("имя");
+  });
+
+  it.each(["agency", "other"])("%s — внешний получатель не увеличивает личную долю", async kind => {
+    const named = [
+      { payment_id:"p", kind, amount:10000.01, note:"", paid_on:row.paid_on, recipient_type:"executor", recipient_name:"Иван" },
+      { payment_id:"p", kind, amount:5000, note:"", paid_on:row.paid_on, recipient_type:"client", recipient_name:"Бюро", recipient_client_id:"c" },
+    ];
+    const items = groupExtras(named, 2);
+    expect(extraError(items[0])).toBe("");
+    expect(extraTotals(items).total).toBe(15000.01);
+    expect(personalExtras(items, "owner")).toEqual([]);
+    expect(personalExtras(items, "c")).toEqual([]);
+    expect(selectionTotals([{...project, extras:items}],{},"owner")).toMatchObject({received:70000, remaining:30000});
+    const rpc = vi.fn().mockResolvedValue({data:named});
+    expect(await saveExtras({rpc}, "a", items, items)).toEqual(items);
+    expect(rpc.mock.calls[0][1].p_expected).toEqual(named);
+    expect(() => groupExtras([{ ...named[0], recipient_name:null }],1)).toThrow();
+  });
+
   it("делит сумму до копейки и не принимает неполную или повторную долю", () => {
     const pay = extras[0];
     const parts = splitEvenly("15000.01", pay.parts);

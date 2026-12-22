@@ -8924,8 +8924,8 @@ function BackupPanel({ projects, txs, client, ownerId, onImported, onClose, show
       for (const p of data.projects) {
         if (p.extrasUnavailable) throw new Error("В копии не загружены доплаты объекта «" + p.name + "»");
         if (!p.extras?.length) continue;
-        const eligible = new Set([ownerId, ...(data.shares?.[p.id] || []).filter(s => +s.shareValue > 0).map(s => s.participantUserId)]);
-        if (p.ownerId !== ownerId || p.extras.some(pay => extraError(pay) || pay.parts.some(part => !eligible.has(part.userId)))) {
+        const eligible = new Set([ownerId, ...(p.executors || []).map(e => e.userId).filter(Boolean), ...(data.shares?.[p.id] || []).filter(s => +s.shareValue > 0).map(s => s.participantUserId)]);
+        if (p.ownerId !== ownerId || p.extras.some(pay => extraError(pay) || pay.parts.some(part => (part.userId && !eligible.has(part.userId)) || (part.clientId && part.clientId !== p.clientId)))) {
           throw new Error("Нельзя восстановить доплаты «" + p.name + "» без исходного владельца и получателей. Импорт не переносит команду.");
         }
       }

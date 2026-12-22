@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Trash2, X } from "lucide-react";
-import { extraKinds, extraError, extraTotals, formatExtra, splitEvenly } from "../lib/projectExtras";
+import { extraKinds, extraError, extraTotals, formatExtra, recipientKey, recipientOptions, splitEvenly } from "../lib/projectExtras";
 
 const row = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 };
 const muted = { color: "var(--text-secondary)", fontSize: 12 };
@@ -28,12 +28,7 @@ export default function ExtraPayments({ form, owner, profile, onChange, loadMemb
     return () => { active = false; };
   }, [form.id, owner, client, loadMembers, attempt]);
 
-  const people = new Map([[profile.id, "Я · " + (profile.name || profile.email)]]);
-  const add = (id, name) => { if (id && !people.has(id)) people.set(id, name || id); };
-  for (const m of members) add(m.user_id, m.name || m.email);
-  for (const m of [...(form.teamDraft || []), ...form.executors]) add(m.userId, m.name);
-  for (const sh of form.shares) if (+sh.shareValue > 0) add(sh.participantUserId, sh.label);
-
+  const people = recipientOptions(form, profile, members);
   const items = form.extras || [];
   const update = (id, patch) => onChange(items.map(item => item.id === id ? { ...item, ...patch } : item));
   const field = { ...input, minWidth: 110, flex: "1 1 124px" };
@@ -54,6 +49,10 @@ export default function ExtraPayments({ form, owner, profile, onChange, loadMemb
       const split = parts.length > 1;
       const issue = extraError(pay);
       const changePart = (index, patch) => update(id, { parts: parts.map((p, i) => i === index ? { ...p, ...patch } : p) });
+      const choose = (index, key) => {
+        const recipient = key === "manual" ? { recipientType: "person", recipientName: "" } : people.get(key)?.part;
+        if (recipient) update(id, { parts: parts.map((p, i) => i === index ? { ...recipient, amount: p.amount } : p) });
+      };
       const removePart = index => {
         const rest = parts.filter((_, i) => i !== index);
         update(id, { parts: rest.length === 1 ? [{ ...rest[0], amount: pay.amount }] : rest });
@@ -70,25 +69,40 @@ export default function ExtraPayments({ form, owner, profile, onChange, loadMemb
           <input aria-label="Заметка о доплате" style={field} placeholder="За что" value={pay.note} onChange={e => update(id, { note: e.target.value })} />
           <button type="button" aria-label="Удалить доплату" className={button} onClick={() => onChange(items.filter(x => x.id !== id))}><Trash2 size={15}/></button>
         </div>
-        {parts.map((p, index) => <div key={index} style={{ ...row, marginTop: 8 }}>
-          <span style={muted}>Получатель</span>
-          <select aria-label={"Получатель " + (index + 1)} style={field} value={p.userId} onChange={e => changePart(index, { userId: e.target.value })}>
-            <option value="" disabled>Выберите участника</option>
-            {p.userId && !people.has(p.userId) && <option value={p.userId}>Вне списка · {p.userId.slice(0,8)}</option>}
-            {[...people].map(([uid, label]) => <option key={uid} value={uid} disabled={parts.some((x, i) => i !== index && x.userId === uid)}>{label}</option>)}
+        {parts.map((p, index) => {
+          const key = recipientKey(p);
+          const manual = p.recipientType === "person";
+          const current = people.get(key)?.part;
+          const historical = key && !manual && (!current || p.clientId !== current.clientId || p.recipientType !== current.recipientType);
+          return <div key={index} style={{ ...row, marginTop: 8 }}>
+          <span style={muted}>Получатель {split ? index + 1 : ""}</span>
+          <select aria-label={"Получатель " + (index + 1)} style={field}
+            value={manual ? "manual" : historical ? "saved" : key} onChange={e => choose(index, e.target.value)}>
+            <option value="" disabled>Выберите получателя</option>
+            {historical && <option value="saved">{p.recipientName || ("Вне списка · " + p.userId.slice(0,8))}</option>}
+            {[...people].map(([value, option]) => <option key={value} value={value}
+              disabled={parts.some((x, i) => i !== index && recipientKey(x) === value)}>{option.label}</option>)}
+            <option value="manual">Ввести имя вручную…</option>
           </select>
+          {manual && <input aria-label={"Имя получателя " + (index + 1)} style={field} maxLength={200}
+            placeholder="Имя получателя" value={p.recipientName} onChange={e => changePart(index, { recipientName: e.target.value })} />}
           {split && <>
             <input aria-label={"Сумма получателя " + (index + 1)} type="number" step="0.01" min="0.01" style={field} value={p.amount}
               placeholder="Часть ₽" onChange={e => changePart(index, { amount: e.target.value })} />
             <button type="button" aria-label="Убрать получателя" className={button} onClick={() => removePart(index)}><X size={15}/></button>
           </>}
-        </div>)}
+          </div>;
+        })}
         <div style={{ ...row, marginTop: 8 }}>
-          {people.size === 1 ? <span style={muted}>Для разделения добавьте участника с аккаунтом в команду проекта.</span>
-            : parts.length < people.size && <button type="button" className={button} onClick={() => update(id, { parts: [...parts, {userId:"", amount:""}] })}>+ Получатель</button>}
+          <button type="button" className={button} onClick={() => update(id, { parts: [...parts, {userId:"", amount:""}] })}>
+            {split ? "+ Получатель" : "Разделить"}
+          </button>
           {split && <button type="button" className={button} onClick={() => update(id, { parts: splitEvenly(pay.amount, parts) })}>Поровну</button>}
           <span role="status" style={{ ...muted, color:issue ? "#f8a3a3" : "#6ee7a8" }}>{issue || "Распределено · " + formatExtra(pay.amount)}</span>
         </div>
+        {parts.some(p => p.recipientType) && <div style={{ ...muted, marginTop: 6 }}>
+          Получатели без аккаунта и заказчик учитываются только в этой карточке. Доступ к финансам им не выдаётся.
+        </div>}
       </div>;
     })}
     {owner && <ExtraSummary totals={extraTotals(items)} paid={paid} />}
