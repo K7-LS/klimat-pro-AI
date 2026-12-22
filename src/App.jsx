@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { supabase } from "./lib/supabase";
+import ExtraPayments, { ExtraSummary } from "./components/ExtraPayments";
+import { embeddedExtras, readEmbeddedExtras, extraError, extraIncome, extraTotals, extraKinds, fetchExtras, fetchExternalExtras, saveExtras, formatExtra, personalExtras } from "./lib/projectExtras";
 import PaymentReport from "./components/PaymentReport";
 import { loadPersonalReport } from "./lib/personalReport";
 import { diffLines } from "./lib/lineDiff";
@@ -382,12 +384,16 @@ async function getMyShares(client) {
 // ----------------------------------------------------------------------------
 
 async function fetchProjects(client) {
-  const { data, error } = await client
-    .from("projects")
-    .select("*")
-    .order("created_at", { ascending: false });
+  const query = fields => client.from("projects").select(fields).order("created_at", { ascending: false });
+  const result = await query("*," + embeddedExtras);
+  // При недоступной миграции оставляем реестр видимым, незагруженные доплаты не считаем нулём.
+  const { data, error } = result.error ? await query("*") : result;
   if (error) throw error;
-  return (data || []).map(projectDbToJs);
+  return (data || []).map(row => {
+    const project = projectDbToJs(row);
+    try { return { ...project, extras: readEmbeddedExtras(row) }; }
+    catch { return { ...project, extrasUnavailable: true }; }
+  });
 }
 
 async function fetchTransactions(client) {
@@ -2152,7 +2158,7 @@ function AuthScreen({ onAuthenticated, onError }) {
 // ════════════════════════════════════════════════════════════════════════════
 function ProjectForm({ initial, onSave, onClose, saving, client, profile, showToast, isOwner }) {
   const isMobile = useIsMobile(); // моб-баг #1: парные поля 1fr 1fr сворачиваем в колонку на телефоне
-  const [activeTab, setActiveTab] = useState("main");
+  const [activeTab, setActiveTab] = useState(initial?.pendingExtras || initial?.openFinance ? "fin" : "main");
   const [moreFields, setMoreFields] = useState(false);
   const [discussion, setDiscussion] = useState("customer");
   const [taskDraft, setTaskDraft] = useState("");
@@ -2171,7 +2177,7 @@ function ProjectForm({ initial, onSave, onClose, saving, client, profile, showTo
     // v2.2 исполнители
     executors: (initial.executors || []).map(e => ({ name: e.name || "", userId: e.userId || null })),
     // v3.0 платежи (загружаются в useEffect ниже)
-    payments: [],
+    payments: [], extras: [],
   } : {
     name: "", client: "", executor: "", type: "ОВиК", stage: "В работе",
     startDate: todayStr(), deadline: "", contractSum: "", paidAmount: "", notes: "",
@@ -2186,7 +2192,7 @@ function ProjectForm({ initial, onSave, onClose, saving, client, profile, showTo
     // v2.2 поля
     executors: [],
     // v3.0 платежи
-    payments: [],
+    payments: [], extras: [],
     // №7: черновик команды при СОЗДАНИИ (после insert добавится в project_members)
     teamDraft: [],
   });
@@ -2284,14 +2290,15 @@ function ProjectForm({ initial, onSave, onClose, saving, client, profile, showTo
     setPaymentLoad("loading");
     Promise.all([
       fetchProjectPayments(client, initial.id),
+      fetchExtras(client, initial.id),
       client.from("project_shares").select("*", { count: "exact" }).eq("project_id", initial.id),
-    ]).then(([payments, result]) => {
+    ]).then(([payments, extras, result]) => {
       if (result.error || result.count !== result.data?.length) throw new Error("Не удалось загрузить все доли");
       const shares = result.data.map(shareDbToJs).map(sh => ({ ...sh, label: sh.participantLabel || sh.participantName || "участник" }));
       if (current) {
-        originalFinance.current = { payments, shares };
-        initialForm.current = { ...initialForm.current, payments, shares };
-        setF(p => ({ ...p, payments, shares }));
+        originalFinance.current = { payments, shares, extras: initial.pendingExtras ? [] : extras };
+        initialForm.current = { ...initialForm.current, payments, shares, extras };
+        setF(p => ({ ...p, payments, shares, extras: initial.pendingExtras || extras }));
         setPaymentLoad("ready");
       }
     }).catch(() => { if (current) setPaymentLoad("error"); });
@@ -2519,9 +2526,12 @@ function ProjectForm({ initial, onSave, onClose, saving, client, profile, showTo
         ))}
         <button type="button" onClick={addPayment} className={BTN.edit}>+ платёж</button>
         <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
-          Оплачено всего: <span style={{ color: "#6ee7a8", fontWeight: 600 }}>{fmt((f.payments || []).reduce((s, p) => s + (+p.amount || 0), 0))}</span>
+          По договору оплачено: <span style={{ color: "#6ee7a8", fontWeight: 600 }}>{fmt((f.payments || []).reduce((s, p) => s + (+p.amount || 0), 0))}</span>
         </div>
       </div>
+
+      <ExtraPayments form={f} owner={isOwner} profile={profile} onChange={items => s("extras", items)}
+        client={client} loadMembers={fetchProjectMembers} today={todayStr()} input={BASE_INPUT} button={BTN.edit} />
 
       {/* ═══ НОВАЯ СЕКЦИЯ: Доли участников (v2.1) ═══ */}
       {(() => {
@@ -2969,10 +2979,14 @@ function ProjectForm({ initial, onSave, onClose, saving, client, profile, showTo
           ? (actLoading ? <Empty text="Загружаем историю…" /> : <ActivityFeed items={projActivity} />)
           : <Empty text="История доступна после сохранения проекта" />}
       </>)}
-      {paymentLoad === "error" && <p role="alert">Доли или платежи не загрузились. Чтобы сохранить карточку, <button type="button" className={BTN.ghost} onClick={() => setPaymentAttempt(n => n + 1)}>повторите загрузку</button>.</p>}
+      {paymentLoad === "error" && <p role="alert">Не удалось загрузить доли, платежи или доплаты. Чтобы сохранить карточку, <button type="button" className={BTN.ghost} onClick={() => setPaymentAttempt(n => n + 1)}>повторите загрузку</button>.</p>}
       <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
         <button onClick={requestClose ?? onClose} className={BTN.ghost} style={{ flex: 1 }} disabled={saving}>Отмена</button>
-        <button onClick={() => { if(!f.name||!f.name.trim()){ setActiveTab("main"); showToast("Введите название объекта","error"); return; } onSave(f, { sharesChanged: originalFinance.current ? originalFinance.current.shares !== f.shares : !!f.shares?.length,
+        <button onClick={() => { if(!f.name||!f.name.trim()){ setActiveTab("main"); showToast("Введите название объекта","error"); return; }
+          const issue = f.extras.map(extraError).find(Boolean);
+          if (issue) { setActiveTab("fin"); showToast(issue, "error"); return; }
+          onSave(f, { onlyExtras: !!initial?.id && !formHasChanges({ ...f, extras: initialForm.current.extras }, initialForm.current),
+            previousExtras: originalFinance.current?.extras || [], sharesChanged: originalFinance.current ? originalFinance.current.shares !== f.shares : !!f.shares?.length,
           paymentsChanged: originalFinance.current ? originalFinance.current.payments !== f.payments : !!f.payments?.length }); }} className={BTN.primary} style={{ flex: 2, opacity: (saving || !paymentsReady) ? 0.6 : 1 }} disabled={saving || !paymentsReady}>
           {saving ? "Сохраняем..." : paymentLoad === "error" ? "Сохранение недоступно" : !paymentsReady ? "Загрузка финансов…" : initial?.id ? "Сохранить изменения" : "Создать и открыть"}
         </button>
@@ -3149,7 +3163,7 @@ function MyTasksCard({ data, ...surfaceProps }) {
 // ════════════════════════════════════════════════════════════════════════════
 // DASHBOARD — главная страница с KPI и графиками
 // ════════════════════════════════════════════════════════════════════════════
-function Dashboard({ projects, txs, tasks, onDrillStage, sharesByProject = {}, myShares = [], ownerId = null, paymentsByProject = {} }) {
+function Dashboard({ externalExtras, projects, txs, tasks, onDrillStage, sharesByProject = {}, myShares = [], ownerId = null, paymentsByProject = {} }) {
   const [period, setPeriod] = useState("month");
   const range = periodRange(period);
   const prevRange = prevPeriodRange(period);
@@ -3162,7 +3176,7 @@ function Dashboard({ projects, txs, tasks, onDrillStage, sharesByProject = {}, m
 
   // Проектные платежи (моя доля) подмешиваем к ручным txs как псевдо-доходы — чтобы
   // KPI «Доходы»/«Баланс за период» и график считались как на вкладке «Финансы».
-  const allTxs = [...txs, ...projectIncomeTxs(paymentsByProject, projects, sharesByProject, ownerId)];
+  const allTxs = [...txs, ...projectIncomeTxs(paymentsByProject, projects, sharesByProject, ownerId, externalExtras)];
 
   const bal = periodBalance(allTxs, range);
   const prevBal = prevRange ? periodBalance(allTxs, prevRange).balance : null;
@@ -3172,7 +3186,7 @@ function Dashboard({ projects, txs, tasks, onDrillStage, sharesByProject = {}, m
   const expCats = expenseByCategory(txs, range);
   const debt = receivables(projects, sharesByProject, ownerId);
   const sharesTot = mySharesTotals(myShares);
-  const myReceived = ownerReceived(projects, sharesByProject, ownerId) + sharesTot.received;
+  const myReceived = ownerReceived(projects, sharesByProject, ownerId) + sharesTot.received + extraTotals(extraIncome(projects, ownerId, "", externalExtras)).total;
   const debtTotal = debt.total + sharesTot.receivable;
   const mineInPortfolio = portfolioMineTotal(projects, sharesByProject, ownerId, myShares); // замечание B
   const today = todayStr();
@@ -3619,12 +3633,15 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
     if (p) { setModal(p); onProjectOpened?.(); }
   }, [pendingProjectId, projects]);
 
-  const saveProject = async (form, { sharesChanged, paymentsChanged }) => {
+  const saveProject = async (form, { sharesChanged, paymentsChanged, previousExtras, onlyExtras }) => {
     let created = null;
+    let extrasAttemptId;
     setSaving(true);
     try {
       let saved;
-      if (modal === "add") {
+      if (onlyExtras) {
+        saved = modal;
+      } else if (modal === "add") {
         saved = await insertProject(client, form, ownerId);
         setProjects(prev => [saved, ...prev]);
         created = saved;
@@ -3638,7 +3655,7 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
         }
       } else {
         saved = await updateProject(client, modal.id, form);
-        setProjects(prev => prev.map(p => p.id === saved.id ? saved : p));
+        setProjects(prev => prev.map(p => p.id === saved.id ? { ...p, ...saved } : p));
 
         // follow-up Фазы 3: смена стадии через форму → уведомить заказчика (best-effort).
         // Гвард по modal.stage (прежняя) vs form.stage (новая) — иначе push при любом сохранении.
@@ -3703,17 +3720,22 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
           }
         }
         await setProjectPayments(client, projectId, paymentsToSave);
-        // Перезагружаем проекты, чтобы получить paid_amount пересчитанный триггером
         const freshProjects = await fetchProjects(client);
         setProjects(freshProjects);
         // Обновляем платежи в App-state, чтобы Finance показал свежий проектный доход без reload
         if (setPaymentsByProject) { try { setPaymentsByProject(await fetchMyPayments(client)); } catch { /* не критично */ } }
       }
+      if (form.extras !== previousExtras && (form.extras.length || previousExtras.length)) {
+        extrasAttemptId = saved.id;
+        const extras = await saveExtras(client, saved.id, form.extras, previousExtras);
+        setProjects(prev => prev.map(p => p.id === saved.id ? { ...p, extras, extrasUnavailable: false } : p));
+      }
       setModal(created ? saved : null);
       showToast(created ? "Объект создан" : "Изменения сохранены");
     } catch (e) {
-      if (created) setModal(created);
-      showToast((created ? "Объект создан, часть данных не сохранена. " : "Ошибка сохранения. ") + (e.message || ""), "error");
+      if (extrasAttemptId) setProjects(prev => prev.map(p => p.id === extrasAttemptId ? { ...p, extrasUnavailable: true } : p));
+      if (created) setModal({ ...created, pendingExtras: form.extras });
+      showToast((created ? "Объект создан, часть данных не сохранена. " : "Ошибка сохранения. Часть изменений могла сохраниться. ") + (e.message || ""), "error");
     } finally {
       setSaving(false);
     }
@@ -3859,10 +3881,13 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
                         ? <span onClick={canManage?(e)=>openQE(e,p.id,"payment"):undefined} style={{color:"var(--text-secondary)",cursor:canManage?"pointer":"default"}}>Оплачено: <span style={{color:"#6ee7a8",fontWeight:600}}>{fmt(paid)}</span>{canManage&&<span style={{marginLeft:4,background:"#d4af37",color:"#1c1c1a",borderRadius:4,fontSize:10,fontWeight:800,padding:"0 4px"}}>+</span>}</span>
                         : (canManage&&contract>0&&<span onClick={(e)=>openQE(e,p.id,"payment")} style={{color:"var(--text-tertiary)",cursor:"pointer"}}>+ платёж</span>)}
                       {contract>0&&paid>0&&<span style={{color:"var(--text-secondary)"}}>Остаток: <span style={{color:"#d4af37",fontWeight:600}}>{fmt(contract-paid)}</span></span>}
+                      {p.ownerId === profile.id && <button type="button" className={BTN.edit} onClick={() => setModal({...p, openFinance:true})}>Доплаты</button>}
                       {p.deadline
                         ? <span onClick={canEdit?(e)=>openQE(e,p.id,"deadline"):undefined} style={{color:"var(--text-secondary)",cursor:canEdit?"pointer":"default"}}>📅 Дедлайн: <span style={{color:isOverdue?"#f8a3a3":"#fafaf7",fontWeight:isOverdue?600:400}}>{fmtD(p.deadline)}</span>{canEdit?" ▾":""}</span>
                         : (canEdit&&<span onClick={(e)=>openQE(e,p.id,"deadline")} style={{color:"var(--text-tertiary)",cursor:"pointer"}}>📅 Срок</span>)}
                     </div>
+                    <ExtraSummary totals={extraTotals(p.ownerId === profile.id ? p.extras || [] : personalExtras(p.extras, profile.id))}
+                      paid={p.ownerId === profile.id ? paid : null} />
                     {contract>0&&paid>0&&(
                       <div style={{display:"flex",alignItems:"center",gap:8,marginTop:8}}>
                         <div style={{flex:1,height:3,background:"#141414",borderRadius:2,overflow:"hidden"}}>
@@ -4131,10 +4156,12 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
         {selectMode && selectedIds.size > 0 && (() => {
           const sel = projects.filter(p => selectedIds.has(p.id));
           const t = selectionTotals(sel, sharesByProject, ownerId);
+          const myExtras = extraTotals(sel.flatMap(p => personalExtras(p.extras, ownerId)));
           return (
             <div style={{ position: "sticky", bottom: 0, background: "#101012", border: "1px solid rgba(255,255,255,0.10)", borderRadius: 12, padding: 14, marginTop: 12, zIndex: 30 }}>
               <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 8, fontSize: 13, color: "#d8d8d4" }}>
-                <span>Получено: <b style={{ color: "#6ee7a8" }}>{fmt(t.received)}</b></span>
+                <span>Получено: <b style={{ color: "#6ee7a8" }}>{formatExtra(t.received)}</b></span>
+                {myExtras.total > 0 && <span>В том числе мои доплаты · {formatExtra(myExtras.total)}</span>}
                 <span>К получению: <b style={{ color: t.remaining > 0 ? "#f8a3a3" : "var(--text-tertiary)" }}>{fmt(t.remaining)}</b></span>
                 <span>Сумма договоров: <b style={{ color: "#e8c860" }}>{fmt(t.contract)}</b></span>
                 <span style={{ marginLeft: "auto", color: "var(--text-tertiary)" }}>выбрано: {sel.length}</span>
@@ -4143,7 +4170,7 @@ function Projects({ projects, setProjects, clients, client, profile, ownerId, sh
                 {t.breakdown.map(b => (
                   <div key={b.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-secondary)" }}>
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginRight: 8 }}>{b.name}</span>
-                    <span style={{ color: "#6ee7a8", flexShrink: 0 }}>{fmt(b.received)}</span>
+                    <span style={{ color: "#6ee7a8", flexShrink: 0 }}>{formatExtra(b.received)}</span>
                   </div>
                 ))}
               </div>
@@ -5797,7 +5824,7 @@ function CsvImportModal({ onClose, onImport, client, selfNames = [], existingHas
 // ════════════════════════════════════════════════════════════════════════════
 // FINANCE
 // ════════════════════════════════════════════════════════════════════════════
-function Finance({ txs, setTxs, client, ownerId, showToast, projects = [], sharesByProject = {}, myShares = [], paymentsByProject = {}, selfNames = [] }) {
+function Finance({ externalExtras, txs, setTxs, client, ownerId, showToast, projects = [], sharesByProject = {}, myShares = [], paymentsByProject = {}, selfNames = [] }) {
   const isMobile = useIsMobile(); // моб: пироги/гриды сворачиваем в колонку на телефоне
   const [modal, setModal]           = useState(null);
   const [typeFilter, setTypeFilter] = useState("all");
@@ -5853,13 +5880,14 @@ function Finance({ txs, setTxs, client, ownerId, showToast, projects = [], share
 
   const inc = filtered.filter(t=>t.type==="income").reduce((s,t)=>s+(+t.amount||0),0);
   const exp = filtered.filter(t=>t.type==="expense").reduce((s,t)=>s+(+t.amount||0),0);
-  const projIncomeMonth = myProjectIncomeForMonth(paymentsByProject, projects, sharesByProject, ownerId, monthF);
+  const projIncomeMonth = myProjectIncomeForMonth(paymentsByProject, projects, sharesByProject, ownerId, monthF, externalExtras);
   const incTotal = inc + projIncomeMonth;
 
   // Сводка «по проектам» (read-only): получено и к получению по МОЕЙ доле — теми же
   // расчётами, что и дашборд. У paidAmount нет даты платежа → показываем «всего»,
   // вне помесячного фильтра ручного кошелька (отдельный блок, не смешиваем с txs).
-  const projReceived   = ownerReceived(projects, sharesByProject, ownerId) + mySharesTotals(myShares).received;
+  const extras = extraTotals(extraIncome(projects, ownerId, "", externalExtras));
+  const projReceived = ownerReceived(projects, sharesByProject, ownerId) + mySharesTotals(myShares).received + extras.total;
   const projReceivable = receivables(projects, sharesByProject, ownerId).total + mySharesTotals(myShares).receivable;
 
   const expByCat = EXPENSE_CATS
@@ -5868,7 +5896,10 @@ function Finance({ txs, setTxs, client, ownerId, showToast, projects = [], share
   const incByCat = INCOME_CATS
     .map(c=>({name:c,value:filtered.filter(t=>t.type==="income"&&t.category===c).reduce((s,t)=>s+(+t.amount||0),0)}))
     .filter(d=>d.value>0);
-  const incByCatFull = projIncomeMonth > 0 ? [...incByCat, { name: "Проектные доходы", value: projIncomeMonth }] : incByCat;
+  const monthExtras = extraTotals(extraIncome(projects, ownerId, monthF, externalExtras));
+  const byContract = Math.round((projIncomeMonth - monthExtras.total) * 100) / 100;
+  const incByCatFull = [...incByCat, { name: "По договору", value: byContract },
+    ...Object.entries(extraKinds).map(([key, name]) => ({ name, value: monthExtras[key] }))].filter(x => x.value > 0);
 
   const tt = {background:"#141414",border:"1px solid #141414",borderRadius:8,fontSize:12,color:"white"};
 
@@ -5898,7 +5929,11 @@ function Finance({ txs, setTxs, client, ownerId, showToast, projects = [], share
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <div style={{ textAlign: "center" }}>
               <Label>Получено по проектам</Label>
-              <div style={{ fontSize: 16, fontWeight: 900, color: "#6ee7a8", marginTop: 4 }}>{fmt(projReceived)}</div>
+              <div style={{ fontSize: 16, fontWeight: 900, color: "#6ee7a8", marginTop: 4 }}>{formatExtra(projReceived)}</div>
+              {extras.total > 0 && <div style={{ fontSize:12, color:"var(--text-secondary)" }}>
+                По договору · {formatExtra(projReceived - extras.total)}
+                {Object.entries(extraKinds).map(([key, label]) => extras[key] > 0 && <div key={key}>{label} · {formatExtra(extras[key])}</div>)}
+              </div>}
             </div>
             <div style={{ textAlign: "center" }}>
               <Label>К получению</Label>
@@ -6012,10 +6047,10 @@ function Finance({ txs, setTxs, client, ownerId, showToast, projects = [], share
 // ════════════════════════════════════════════════════════════════════════════
 // ANALYTICS
 // ════════════════════════════════════════════════════════════════════════════
-function Analytics({ projects, txs, sharesByProject = {}, ownerId = null, paymentsByProject = {} }) {
+function Analytics({ externalExtras, projects, txs, sharesByProject = {}, ownerId = null, paymentsByProject = {} }) {
   const now = new Date();
   // Проектные платежи (моя доля) как псевдо-доходы — баланс по месяцам как в «Финансах».
-  const allTxs = [...txs, ...projectIncomeTxs(paymentsByProject, projects, sharesByProject, ownerId)];
+  const allTxs = [...txs, ...projectIncomeTxs(paymentsByProject, projects, sharesByProject, ownerId, externalExtras)];
   const byType = PROJECT_TYPES
     .map(type=>({
       name:type,
@@ -8870,7 +8905,7 @@ function BackupPanel({ projects, txs, client, ownerId, onImported, onClose, show
 
   // C5: бэкап теперь включает платежи и доли (раньше терялись → «Оплачено» обнулялось при импорте).
   const exportJson = JSON.stringify({
-    version: 3,
+    version: 4,
     exportedAt: new Date().toISOString(),
     projects,
     txs,
@@ -8885,7 +8920,17 @@ function BackupPanel({ projects, txs, client, ownerId, onImported, onClose, show
       if (!data || !Array.isArray(data.projects) || !Array.isArray(data.txs)) {
         throw new Error("Неверный формат бэкапа: ожидаются поля projects и txs");
       }
+      // Импорт создаёт новые проекты без команды. Не теряем чужие части и не выдаём права автоматически.
+      for (const p of data.projects) {
+        if (p.extrasUnavailable) throw new Error("В копии не загружены доплаты объекта «" + p.name + "»");
+        if (!p.extras?.length) continue;
+        const eligible = new Set([ownerId, ...(data.shares?.[p.id] || []).filter(s => +s.shareValue > 0).map(s => s.participantUserId)]);
+        if (p.ownerId !== ownerId || p.extras.some(pay => extraError(pay) || pay.parts.some(part => !eligible.has(part.userId)))) {
+          throw new Error("Нельзя восстановить доплаты «" + p.name + "» без исходного владельца и получателей. Импорт не переносит команду.");
+        }
+      }
       const insertedP = await insertProjectsBulk(client, data.projects, ownerId);
+      const extrasFailed = [];
       const insertedT = await insertTransactionsBulk(client, data.txs, ownerId);
       // C5: восстановить платежи и доли. Проекты создаются с НОВЫМИ id → маппим старый id
       // проекта (data.projects[i].id) на новый (insertedP[i].id) по позиции (bulk insert
@@ -8916,8 +8961,22 @@ function BackupPanel({ projects, txs, client, ownerId, onImported, onClose, show
             try { await client.rpc("set_project_shares", { p_project_id: newId, p_rows: rows }); restoredSh++; } catch (e) { /* не критично */ }
           }
         }
+        const supplements = data.projects[i].extras;
+        if (supplements?.length) {
+          try {
+            insertedP[i].extras = await saveExtras(client, newId, supplements, []);
+          } catch {
+            insertedP[i].extrasUnavailable = true;
+            extrasFailed.push(insertedP[i].name);
+          }
+        }
       }
       onImported(insertedP, insertedT);
+      if (extrasFailed.length) {
+        showToast("Объекты созданы. Не удалось подтвердить доплаты по объектам " + extrasFailed.join(", ") + ". Не повторяйте импорт.", "error");
+        onClose();
+        return;
+      }
       const extra = (restoredPay || restoredSh) ? ` (платежи: ${restoredPay}, доли: ${restoredSh})` : "";
       showToast(`✓ Импортировано: проектов ${insertedP.length}, транзакций ${insertedT.length}${extra}`);
       onClose();
@@ -9135,6 +9194,7 @@ export default function App() {
   const [tasks, setTasks]           = useState([]);
   const [sharesByProject, setSharesByProject] = useState({});
   const [myShares, setMyShares]     = useState([]);
+  const [externalExtras, setExternalExtras] = useState([]);
   const [paymentsByProject, setPaymentsByProject] = useState({});
   const [clients, setClients]       = useState([]); // v1.5
   const [clientProjects, setClientProjects] = useState([]); // D роль заказчика: мои заказы
@@ -9246,7 +9306,7 @@ export default function App() {
               setPhase("ready");
               return;
             }
-            const [p, t, cl, tk, sh, ms, pb, cp, pp, icr] = await Promise.all([
+            const [p, t, cl, tk, sh, ms, pb, ext, cp, pp, icr] = await Promise.all([
               fetchProjects(supabase).catch(() => []),
               fetchTransactions(supabase).catch(() => []),
               fetchClients(supabase).catch(() => []),
@@ -9254,6 +9314,7 @@ export default function App() {
               fetchProjectShares(supabase).catch(() => ({})),
               getMyShares(supabase).catch(() => []),
               fetchMyPayments(supabase).catch(() => ({})),
+              fetchExternalExtras(supabase).catch(() => null),
               fetchMyClientProjects(supabase).catch(() => []),
               fetchMyProjectPayments(supabase).catch(() => []),
               amIClient(supabase).catch(() => false),
@@ -9265,6 +9326,7 @@ export default function App() {
             setSharesByProject(sh);
             setMyShares(ms);
             setPaymentsByProject(pb);
+            setExternalExtras(ext);
             setClientProjects(cp);
             setClientPayments(pp);
             setHasClientRole(icr);
@@ -9305,6 +9367,7 @@ export default function App() {
         setSharesByProject({});
         setMyShares([]);
         setPaymentsByProject({});
+        setExternalExtras([]);
         setPhase("auth");
       }
     });
@@ -9345,7 +9408,7 @@ export default function App() {
         showToast(`Добро пожаловать, ${prof.name || prof.email.split("@")[0]}!`);
         return;
       }
-      const [p, t, cl, tk, sh, ms, pb, cp, pp, icr] = await Promise.all([
+      const [p, t, cl, tk, sh, ms, pb, ext, cp, pp, icr] = await Promise.all([
         fetchProjects(supabase),
         fetchTransactions(supabase),
         fetchClients(supabase).catch(() => []),
@@ -9353,6 +9416,8 @@ export default function App() {
         fetchProjectShares(supabase).catch(() => ({})),
         getMyShares(supabase).catch(() => []),
         fetchMyPayments(supabase).catch(() => ({})),
+
+        fetchExternalExtras(supabase).catch(() => null),
         fetchMyClientProjects(supabase).catch(() => []),
         fetchMyProjectPayments(supabase).catch(() => []),
         amIClient(supabase).catch(() => false),
@@ -9364,6 +9429,7 @@ export default function App() {
       setSharesByProject(sh);
       setMyShares(ms);
       setPaymentsByProject(pb);
+      setExternalExtras(ext);
       setClientProjects(cp);
       setClientPayments(pp);
       setHasClientRole(icr);
@@ -9880,14 +9946,15 @@ export default function App() {
                 {effectiveTab === "myorders"  && <ClientOrdersPage orders={clientProjects} client={supabase} profile={profile} showToast={showToast} onChanged={async () => { try { setClientProjects(await fetchMyClientProjects(supabase)); } catch (e) {} }} />}
               </>
             ) : <>
-            {effectiveTab === "dashboard" && <Dashboard projects={projects} txs={txs} tasks={tasks} onDrillStage={(stage) => { setPendingStageFilter(stage); setTab("projects"); }} sharesByProject={sharesByProject} myShares={myShares} ownerId={profile.id} paymentsByProject={paymentsByProject} />}
+            {(externalExtras === null || projects.some(p => p.extrasUnavailable)) && <p role="alert" style={{color:"#f8a3a3"}}>Не все доплаты загрузились. Итоги неполные. Обновите страницу.</p>}
+            {effectiveTab === "dashboard" && <Dashboard externalExtras={externalExtras} projects={projects} txs={txs} tasks={tasks} onDrillStage={(stage) => { setPendingStageFilter(stage); setTab("projects"); }} sharesByProject={sharesByProject} myShares={myShares} ownerId={profile.id} paymentsByProject={paymentsByProject} />}
             {effectiveTab === "projects" && <Projects projects={projects} setProjects={setProjects} clients={clients} client={supabase} profile={profile} ownerId={profile.id} showToast={showToast} initialStageFilter={pendingStageFilter} sharesByProject={sharesByProject} setSharesByProject={setSharesByProject} pendingProjectId={pendingProjectId} onProjectOpened={() => setPendingProjectId(null)} setPaymentsByProject={setPaymentsByProject} onMakeReport={(sel)=>{ setReportProjects(sel); setReportModal(true); }} />}
             {effectiveTab === "tasks" && <TasksView client={supabase} profile={profile} projects={projects} showToast={showToast} />}
             {effectiveTab === "clients" && <ClientsPage clients={clients} setClients={setClients} projects={projects} client={supabase} ownerId={profile.id} showToast={showToast} />}
             {effectiveTab === "requests" && <EmployeeRequestsPage client={supabase} showToast={showToast} />}
             {effectiveTab === "myorders" && <ClientOrdersPage orders={clientProjects} client={supabase} profile={profile} showToast={showToast} onChanged={async () => { try { setClientProjects(await fetchMyClientProjects(supabase)); } catch (e) {} }} />}
-            {effectiveTab === "finance" && <Finance txs={txs} setTxs={setTxs} client={supabase} ownerId={profile.id} showToast={showToast} projects={projects} sharesByProject={sharesByProject} myShares={myShares} paymentsByProject={paymentsByProject} selfNames={selfTransferNames} />}
-            {effectiveTab === "analytics" && <Analytics projects={projects} txs={txs} sharesByProject={sharesByProject} ownerId={profile.id} paymentsByProject={paymentsByProject} />}
+            {effectiveTab === "finance" && <Finance externalExtras={externalExtras} txs={txs} setTxs={setTxs} client={supabase} ownerId={profile.id} showToast={showToast} projects={projects} sharesByProject={sharesByProject} myShares={myShares} paymentsByProject={paymentsByProject} selfNames={selfTransferNames} />}
+            {effectiveTab === "analytics" && <Analytics externalExtras={externalExtras} projects={projects} txs={txs} sharesByProject={sharesByProject} ownerId={profile.id} paymentsByProject={paymentsByProject} />}
             {effectiveTab === "admin" && profile?.role === "admin" && <AdminPage profile={profile} client={supabase} showToast={showToast} />}
             </>}
           </motion.div>

@@ -1,3 +1,4 @@
+import { embeddedExtras, readEmbeddedExtras, personalExtras } from "./projectExtras";
 import Decimal from "decimal.js-light";
 
 const money = value => value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
@@ -11,7 +12,7 @@ export function personalReportRow(project, viewerId) {
   const contract = new Decimal(project.contract_sum ?? 0);
   const owned = project.owner_id === viewerId;
   const relevant = owned ? shares : shares.filter(share => share.participant_user_id === viewerId);
-  const row = { id: project.id, name: project.name, client: project.client, stage: project.stage,
+  const row = { extras: personalExtras(project.extras, viewerId), id: project.id, name: project.name, client: project.client, stage: project.stage,
     deadline: project.deadline, executor: project.executor, type: project.type, notes: project.notes };
   if (!owned && !relevant.length) return { ...row, reason: "Доля не назначена" };
   const allocated = relevant.reduce((sum, share) => {
@@ -36,11 +37,11 @@ export async function loadPersonalReport(client, ids, viewerId) {
   for (let i = 0; i < ids.length; i += 50) {
     const batch = ids.slice(i, i + 50);
     const { data, error } = await client.from("projects")
-      .select("id,name,client,stage,deadline,type,executor,notes,owner_id,contract_sum,paid_amount,project_shares(participant_user_id,share_kind,share_value),share_count:project_shares(count)")
+      .select("id,name,client,stage,deadline,type,executor,notes,owner_id,contract_sum,paid_amount,project_shares(participant_user_id,share_kind,share_value),share_count:project_shares(count)," + embeddedExtras)
       .in("id", batch);
     if (error) throw error;
     if (data?.length !== batch.length) throw new Error("Список доступных проектов изменился. Откройте проекты заново.");
-    for (const project of data) rows.set(project.id, personalReportRow(project, viewerId));
+    for (const project of data) rows.set(project.id, personalReportRow({ ...project, extras: readEmbeddedExtras(project) }, viewerId));
   }
   return ids.map(id => rows.get(id));
 }

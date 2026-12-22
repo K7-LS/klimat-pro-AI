@@ -1,3 +1,4 @@
+import { extraKinds, extraTotals } from "../lib/projectExtras";
 import { ArrowLeft, Printer } from "lucide-react";
 import { createPortal } from "react-dom";
 import "./PaymentReport.css";
@@ -14,6 +15,7 @@ export default function PaymentReport({ rows, author, source, onBack }) {
   const date = new Date().toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
   const totalAmount = rows.reduce((sum, row) => sum + (row.amount ?? 0), 0);
   const totalReceived = rows.reduce((sum, row) => sum + (row.received ?? 0), 0);
+  const extras = extraTotals(rows.flatMap(r => r.extras || []));
   const percent = totalAmount > 0 && rows.every(row => row.amount != null && row.received != null)
     ? Math.round(totalReceived / totalAmount * 100) + "%" : "—";
   return createPortal(<div className="payment-report" role="dialog" aria-modal="true" aria-label="Отчёт по оплатам">
@@ -44,6 +46,15 @@ export default function PaymentReport({ rows, author, source, onBack }) {
         </tr>)}</tbody>
       </table>
       <p className="payment-basis">Поступления распределены пропорционально доле в договоре. Остаток рассчитан отдельно по каждому объекту.{rows.some(r => r.reason) && " В итоги включены только известные суммы."}</p>
+      {extras.total > 0 && <section className="payment-notes">
+        <h2>Мои доплаты</h2>
+        {rows.flatMap(row => (row.extras || []).map(pay => <p key={row.id + pay.id}>
+          <b>{row.name}</b> · {pay.paidOn.split("-").reverse().join(".")} · {extraKinds[pay.kind]} · <b>{format(pay.amount)}</b>
+        </p>))}
+        <p>По договору · {format(totalReceived)}
+          {Object.entries(extraKinds).map(([k, name]) => extras[k] > 0 && <span key={k}> · {name} · {format(extras[k])}</span>)}</p>
+        <p><b data-tone="settled">Всего с доплатами · {format(totalReceived + extras.total)}</b></p>
+      </section>}
       {rows.some(row => row.notes) && <section className="payment-notes"><h2>Примечания</h2>{rows.filter(row => row.notes).map(row => <p key={row.id}><b>{row.name}</b> · {row.notes}</p>)}</section>}
     </article>
   </div>, document.body);

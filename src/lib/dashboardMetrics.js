@@ -1,3 +1,4 @@
+import { extraIncome, extraKinds, extraTotals, personalExtras } from "./projectExtras";
 // Чистые расчёты для дашборда (этап 6.5). Без React/Supabase — только данные.
 // Транзакция: { date:'YYYY-MM-DD', type:'income'|'expense', amount:number, category }
 // Проект: { id, name, stage, contractSum, paidAmount, ... }
@@ -199,8 +200,8 @@ export function mySharesTotals(myShares = []) {
 // Моя доля проектных платежей за месяц 'YYYY-MM' — только мои проекты (где ownerId),
 // архив исключён. paymentsByProject: { [projectId]: [{ amount:number, paidOn:'YYYY-MM-DD' }] }.
 // Доля владельца берётся теми же функциями, что и ownerReceived (пропорция от платежа).
-export function myProjectIncomeForMonth(paymentsByProject = {}, projects = [], sharesByProject = {}, ownerId = null, monthStr = '') {
-  let total = 0;
+export function myProjectIncomeForMonth(paymentsByProject = {}, projects = [], sharesByProject = {}, ownerId = null, monthStr = '', externalExtras = null) {
+  let total = extraTotals(extraIncome(projects, ownerId, monthStr, externalExtras)).total;
   for (const p of projects) {
     if (ownerId != null && p.ownerId !== ownerId) continue;
     if (p.stage === 'Архив') continue;
@@ -251,7 +252,7 @@ export function viewerShareOnProject(project, shares = [], viewerId = null) {
 // Считается ТЕМИ ЖЕ долями-пропорциями, что и myProjectIncomeForMonth/ownerReceived
 // (только мои неархивные проекты с договором). Подмешивается к txs перед periodBalance/
 // financeSeries — KPI, график и вкладка «Финансы» остаются согласованы.
-export function projectIncomeTxs(paymentsByProject = {}, projects = [], sharesByProject = {}, ownerId = null) {
+export function projectIncomeTxs(paymentsByProject = {}, projects = [], sharesByProject = {}, ownerId = null, externalExtras = null) {
   const out = [];
   for (const p of projects) {
     if (ownerId != null && p.ownerId !== ownerId) continue;
@@ -264,6 +265,9 @@ export function projectIncomeTxs(paymentsByProject = {}, projects = [], sharesBy
       out.push({ date: pay.paidOn, type: 'income', amount: (Number(pay.amount) || 0) * myShare / contract, category: 'Проектные доходы' });
     }
   }
+  for (const pay of extraIncome(projects, ownerId, '', externalExtras)) {
+    out.push({ date: pay.paidOn, type: 'income', amount: pay.amount, category: extraKinds[pay.kind] });
+  }
   return out;
 }
 
@@ -273,12 +277,16 @@ export function selectionTotals(selectedProjects = [], sharesByProject = {}, own
   const breakdown = [];
   for (const p of selectedProjects) {
     const c = Number(p.contractSum) || 0;
-    const myShare = ownerShareAmount(p, sharesByProject[p.id] || []);
+    const shares = sharesByProject[p.id] || [];
+    const myShare = ownerId && p.ownerId && p.ownerId !== ownerId
+      ? shares.filter(s => s.participantUserId === ownerId).reduce((sum, s) => sum + shareToAmount(s, c), 0)
+      : ownerShareAmount(p, shares);
     const rec = proportionReceived(p.paidAmount, myShare, c);
-    received += rec;
+    const extras = extraTotals(personalExtras(p.extras, ownerId)).total;
+    received += rec + extras;
     remaining += Math.max(0, myShare - rec);
     contract += c;
-    breakdown.push({ id: p.id, name: p.name, received: rec });
+    breakdown.push({ id: p.id, name: p.name, received: rec + extras });
   }
   return { received, remaining, contract, breakdown };
 }
